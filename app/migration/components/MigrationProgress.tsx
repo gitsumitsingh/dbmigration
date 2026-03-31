@@ -3,6 +3,22 @@
 import { useState, useEffect, useRef } from 'react';
 import { DatabaseConnection, Table, MigrationJob } from '@/lib/types';
 
+interface TableVerification {
+  tableName: string;
+  exists: boolean;
+  rowCount: number | null;
+  error?: string;
+}
+
+interface VerificationResult {
+  success: boolean;
+  totalTables: number;
+  existingTables: number;
+  totalRows: number;
+  tables: TableVerification[];
+  error?: string;
+}
+
 interface MigrationProgressProps {
   sourceConnection: DatabaseConnection;
   targetConnection: DatabaseConnection;
@@ -25,6 +41,10 @@ export function MigrationProgress({
   const [migrationJob, setMigrationJob] = useState<MigrationJob | null>(null);
   const [isStarted, setIsStarted] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [verificationResult, setVerificationResult] = useState<VerificationResult | null>(null);
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [verificationError, setVerificationError] = useState<string | null>(null);
+  const [showSchema, setShowSchema] = useState(false);
   const intervalRef = useRef<NodeJS.Timeout | null>(null);
 
   const startMigration = async () => {
@@ -147,6 +167,44 @@ export function MigrationProgress({
       if (!errorMessage.includes('HTTP 5')) {
         setError(`Unable to check migration status: ${errorMessage}`);
       }
+    }
+  };
+
+  const verifyMigration = async () => {
+    setIsVerifying(true);
+    setVerificationError(null);
+    
+    try {
+      console.log('Starting migration verification...');
+      
+      const response = await fetch('/api/verify-migration', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          targetConnection,
+          migratedTables: selectedTables.map(table => table.name),
+          schemaName: 'public',
+        }),
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(`Verification failed (${response.status}): ${errorData.error || 'Unknown error'}`);
+      }
+
+      const result = await response.json();
+      setVerificationResult(result);
+      
+      console.log('Verification completed:', result);
+      
+    } catch (err) {
+      console.error('Verification error:', err);
+      const errorMessage = err instanceof Error ? err.message : 'Failed to verify migration';
+      setVerificationError(errorMessage);
+    } finally {
+      setIsVerifying(false);
     }
   };
 
@@ -343,6 +401,271 @@ export function MigrationProgress({
                       </p>
                     </div>
                   </div>
+                </div>
+                
+                {/* Verification Section */}
+                <div className="bg-white border border-gray-200 rounded-lg p-4">
+                  <h4 className="text-sm font-medium text-gray-900 mb-3">Verify Migration Results</h4>
+                  <p className="text-sm text-gray-600 mb-4">
+                    Check if the data was successfully migrated to the PostgreSQL target database with correct row counts.
+                  </p>
+                  
+                  {!verificationResult && !isVerifying && (
+                    <button
+                      onClick={verifyMigration}
+                      className="w-full flex justify-center items-center py-3 px-4 border border-green-300 shadow-sm text-sm font-medium rounded-md text-green-700 bg-white hover:bg-green-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500"
+                    >
+                      <svg className="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                      Verify Migration in PostgreSQL
+                    </button>
+                  )}
+                  
+                  {isVerifying && (
+                    <div className="flex items-center justify-center py-3">
+                      <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-green-600"></div>
+                      <span className="ml-3 text-sm text-gray-600">Verifying migration results...</span>
+                    </div>
+                  )}
+                  
+                  {verificationError && (
+                    <div className="bg-red-50 border border-red-200 rounded-lg p-3 mb-4">
+                      <div className="text-sm text-red-700">{verificationError}</div>
+                      <button
+                        onClick={verifyMigration}
+                        className="mt-2 text-xs text-red-600 hover:text-red-700 underline"
+                      >
+                        Try Again
+                      </button>
+                    </div>
+                  )}
+                  
+                  {verificationResult && (
+                    <div className="space-y-4">
+                      {/* Overall Status */}
+                      <div className={`rounded-lg p-4 ${
+                        verificationResult.success && verificationResult.existingTables === verificationResult.totalTables
+                          ? 'bg-green-50 border border-green-200'
+                          : 'bg-yellow-50 border border-yellow-200'
+                      }`}>
+                        <div className="flex items-center mb-2">
+                          {verificationResult.success && verificationResult.existingTables === verificationResult.totalTables ? (
+                            <svg className="w-5 h-5 text-green-600 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                            </svg>
+                          ) : (
+                            <svg className="w-5 h-5 text-yellow-600 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L3.098 16.5c-.77.833.192 2.5 1.732 2.5z" />
+                            </svg>
+                          )}
+                          <h5 className={`text-sm font-medium ${
+                            verificationResult.success && verificationResult.existingTables === verificationResult.totalTables
+                              ? 'text-green-900'
+                              : 'text-yellow-900'
+                          }`}>
+                            Verification Results
+                          </h5>
+                        </div>
+                        <p className={`text-sm ${
+                          verificationResult.success && verificationResult.existingTables === verificationResult.totalTables
+                            ? 'text-green-700'
+                            : 'text-yellow-700'
+                        }`}>
+                          {verificationResult.existingTables} of {verificationResult.totalTables} tables found in PostgreSQL with {verificationResult.totalRows.toLocaleString()} total rows
+                        </p>
+                      </div>
+                      
+                      {/* Table Details */}
+                      <div className="max-h-48 overflow-y-auto border border-gray-200 rounded-lg">
+                        <table className="min-w-full divide-y divide-gray-200">
+                          <thead className="bg-gray-50 sticky top-0">
+                            <tr>
+                              <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Table</th>
+                              <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
+                              <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Row Count</th>
+                            </tr>
+                          </thead>
+                          <tbody className="bg-white divide-y divide-gray-200">
+                            {verificationResult.tables.map((table, index) => (
+                              <tr key={index} className="hover:bg-gray-50">
+                                <td className="px-4 py-2 text-sm text-gray-900">{table.tableName}</td>
+                                <td className="px-4 py-2">
+                                  <span className={`inline-flex px-2 py-1 text-xs font-medium rounded-full ${
+                                    table.exists && !table.error
+                                      ? 'bg-green-100 text-green-800'
+                                      : table.error
+                                      ? 'bg-red-100 text-red-800'
+                                      : 'bg-gray-100 text-gray-800'
+                                  }`}>
+                                    {table.exists && !table.error ? 'EXISTS' : table.error ? 'ERROR' : 'MISSING'}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2 text-sm text-gray-900">
+                                  {table.rowCount !== null ? table.rowCount.toLocaleString() : table.error ? '—' : '0'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      
+                      <button
+                        onClick={() => {
+                          setVerificationResult(null);
+                          setVerificationError(null);
+                        }}
+                        className="text-sm text-green-600 hover:text-green-700 underline"
+                      >
+                        Verify Again
+                      </button>
+                    </div>
+                  )}
+                </div>
+                
+                {/* Migrated Schema Display */}
+                <div className="bg-white border border-gray-200 rounded-lg p-4">
+                  <div className="flex items-center justify-between mb-3">
+                    <h4 className="text-sm font-medium text-gray-900">Migrated Database Schema</h4>
+                    <button
+                      onClick={() => setShowSchema(!showSchema)}
+                      className="flex items-center text-sm text-indigo-600 hover:text-indigo-700"
+                    >
+                      <svg className={`w-4 h-4 mr-1 transform transition-transform ${showSchema ? 'rotate-90' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                      </svg>
+                      {showSchema ? 'Hide' : 'Show'} Schema Details ({selectedTables.length} tables)
+                    </button>
+                  </div>
+                  
+                  <p className="text-sm text-gray-600 mb-4">
+                    View the complete schema structure of the {selectedTables.length} migrated tables with columns, data types, and constraints.
+                  </p>
+                  
+                  {showSchema && (
+                    <div className="space-y-4 max-h-96 overflow-y-auto">
+                      {selectedTables.map((table, tableIndex) => (
+                        <div key={tableIndex} className="border border-gray-200 rounded-lg overflow-hidden">
+                          {/* Table Header */}
+                          <div className="bg-gray-50 px-4 py-3 border-b border-gray-200">
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <h5 className="text-sm font-medium text-gray-900">{table.name}</h5>
+                                <p className="text-xs text-gray-500">
+                                  {table.columns.length} columns
+                                  {table.primaryKeys.length > 0 && ` • Primary Key: ${table.primaryKeys.join(', ')}`}
+                                  {table.indexes.length > 0 && ` • ${table.indexes.length} indexes`}
+                                </p>
+                              </div>
+                              <span className="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium bg-green-100 text-green-800">
+                                Migrated
+                              </span>
+                            </div>
+                          </div>
+                          
+                          {/* Columns Table */}
+                          <div className="overflow-x-auto">
+                            <table className="min-w-full divide-y divide-gray-200">
+                              <thead className="bg-gray-50">
+                                <tr>
+                                  <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Column</th>
+                                  <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Type</th>
+                                  <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Nullable</th>
+                                  <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Default</th>
+                                  <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Constraints</th>
+                                </tr>
+                              </thead>
+                              <tbody className="bg-white divide-y divide-gray-200">
+                                {table.columns.map((column, colIndex) => (
+                                  <tr key={colIndex} className="hover:bg-gray-50">
+                                    <td className="px-4 py-2">
+                                      <div className="flex items-center">
+                                        <span className="text-sm text-gray-900 font-medium">{column.name}</span>
+                                        {column.isPrimaryKey && (
+                                          <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800">
+                                            PK
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="px-4 py-2 text-sm text-gray-900">
+                                      <code className="text-xs bg-gray-100 px-1 py-0.5 rounded">{column.dataType}</code>
+                                    </td>
+                                    <td className="px-4 py-2">
+                                      <span className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${
+                                        column.isNullable 
+                                          ? 'bg-yellow-100 text-yellow-800' 
+                                          : 'bg-red-100 text-red-800'
+                                      }`}>
+                                        {column.isNullable ? 'YES' : 'NO'}
+                                      </span>
+                                    </td>
+                                    <td className="px-4 py-2 text-sm text-gray-500">
+                                      {column.defaultValue ? (
+                                        <code className="text-xs bg-gray-100 px-1 py-0.5 rounded">{column.defaultValue}</code>
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                    <td className="px-4 py-2">
+                                      <div className="flex flex-wrap gap-1">
+                                        {column.isPrimaryKey && (
+                                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800">
+                                            PRIMARY KEY
+                                          </span>
+                                        )}
+                                        {column.isAutoIncrement && (
+                                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-green-100 text-green-800">
+                                            AUTO INCREMENT
+                                          </span>
+                                        )}
+                                        {!column.isNullable && !column.isPrimaryKey && (
+                                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-red-100 text-red-800">
+                                            NOT NULL
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          
+                          {/* Indexes */}
+                          {table.indexes.length > 0 && (
+                            <div className="bg-gray-50 px-4 py-3 border-t border-gray-200">
+                              <h6 className="text-xs font-medium text-gray-900 mb-2">Indexes</h6>
+                              <div className="flex flex-wrap gap-2">
+                                {table.indexes.map((index, indexIndex) => (
+                                  <span key={indexIndex} className={`inline-flex items-center px-2 py-1 rounded text-xs font-medium ${
+                                    index.isUnique 
+                                      ? 'bg-purple-100 text-purple-800' 
+                                      : 'bg-gray-100 text-gray-800'
+                                  }`}>
+                                    {index.name} ({index.columns.join(', ')})
+                                    {index.isUnique && ' - UNIQUE'}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  
+                  {!showSchema && (
+                    <div className="text-center py-8 bg-gray-50 rounded-lg">
+                      <svg className="mx-auto h-12 w-12 text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M9 11V9a2 2 0 112 0v2M9 11v6a2 2 0 11-2 0v-6M9 11h4" />
+                      </svg>
+                      <p className="text-sm text-gray-600 mb-1">Click &ldquo;Show Schema Details&rdquo; to view</p>
+                      <p className="text-xs text-gray-500">
+                        Complete table structures, column definitions, data types, and constraints
+                      </p>
+                    </div>
+                  )}
                 </div>
                 
                 {/* Next Actions */}
