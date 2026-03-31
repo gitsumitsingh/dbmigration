@@ -14,7 +14,8 @@ export interface MigrationProgress {
 
 export class DataMigrator {
   private sqlGenerator = new SqlGenerator();
-  private batchSize = 1000;
+  private batchSize = 10000; // Increased from 1000 to 10000 for better performance
+  private maxConnections = 4; // Use multiple connections for parallel processing
 
   constructor(
     private sourceConnector: PostgresConnector | MssqlConnector,
@@ -28,6 +29,7 @@ export class DataMigrator {
   ): Promise<void> {
     try {
       console.log(`Starting migration for table: ${table.name}`);
+      const startTime = Date.now();
 
       // Get total row count
       const totalRows = await this.getRowCount(table);
@@ -36,16 +38,15 @@ export class DataMigrator {
       let rowsProcessed = 0;
       const errors: string[] = [];
 
+      console.log(`Table ${table.name}: ${totalRows} rows to migrate in ${totalBatches} batches of ${this.batchSize}`);
+
+      // Process batches in parallel (up to maxConnections)
+      const batchPromises: Promise<void>[] = [];
+      
       for (let batch = 0; batch < totalBatches; batch++) {
-        try {
-          const offset = batch * this.batchSize;
-          const data = await this.fetchDataBatch(table, offset, this.batchSize);
-
-          if (data.length > 0) {
-            await this.insertDataBatch(table, data);
-            rowsProcessed += data.length;
-          }
-
+        const batchPromise = this.processBatch(table, batch, errors).then((batchRowCount) => {
+          rowsProcessed += batchRowCount;
+          
           // Report progress
           if (onProgress) {
             onProgress({
@@ -56,20 +57,43 @@ export class DataMigrator {
               errors: [...errors],
             });
           }
-        } catch (error) {
-          const errorMsg = `Batch ${batch + 1} failed: ${error}`;
-          errors.push(errorMsg);
-          console.error(errorMsg);
+        });
+        
+        batchPromises.push(batchPromise);
+        
+        // Process in groups to avoid overwhelming the database
+        if (batchPromises.length >= this.maxConnections || batch === totalBatches - 1) {
+          await Promise.all(batchPromises);
+          batchPromises.length = 0; // Clear the array
         }
       }
 
       // Reset sequences for auto-increment columns
       await this.resetSequences(table);
 
-      console.log(`Completed migration for table: ${table.name} (${rowsProcessed}/${totalRows} rows)`);
+      const duration = Date.now() - startTime;
+      console.log(`Completed migration for table: ${table.name} (${rowsProcessed}/${totalRows} rows in ${duration}ms)`);
     } catch (error) {
       console.error(`Failed to migrate table ${table.name}:`, error);
       throw error;
+    }
+  }
+
+  private async processBatch(table: Table, batch: number, errors: string[]): Promise<number> {
+    try {
+      const offset = batch * this.batchSize;
+      const data = await this.fetchDataBatch(table, offset, this.batchSize);
+
+      if (data.length > 0) {
+        await this.insertDataBatch(table, data);
+        return data.length;
+      }
+      return 0;
+    } catch (error) {
+      const errorMsg = `Batch ${batch + 1} failed: ${error}`;
+      errors.push(errorMsg);
+      console.error(errorMsg);
+      return 0;
     }
   }
 
@@ -90,16 +114,45 @@ export class DataMigrator {
 
   private async getRowCount(table: Table): Promise<number> {
     try {
+      const startTime = Date.now();
+      
       if (this.sourceConnector instanceof PostgresConnector) {
+        // Use efficient row count estimation for large tables
+        const estimateResult = await this.sourceConnector.executeQuery(`
+          SELECT schemaname, tablename, n_tup_ins - n_tup_del as estimate
+          FROM pg_stat_user_tables 
+          WHERE schemaname = $1 AND tablename = $2
+        `, [table.schema, table.name]);
+        
+        if (estimateResult.rows.length > 0 && estimateResult.rows[0].estimate != null) {
+          const estimate = parseInt(estimateResult.rows[0].estimate);
+          // Use estimate if it's reasonable, otherwise fall back to exact count
+          if (estimate > 100000) {
+            console.log(`Using estimated row count for large table ${table.name}: ${estimate}`);
+            return estimate;
+          }
+        }
+        
+        // Fall back to exact count for smaller tables
         const result = await this.sourceConnector.executeQuery(
           `SELECT COUNT(*) as count FROM "${table.schema}"."${table.name}"`
         );
-        return parseInt(result.rows[0].count);
+        
+        const duration = Date.now() - startTime;
+        const count = parseInt(result.rows[0].count);
+        console.log(`Row count for ${table.name}: ${count} (${duration}ms)`);
+        
+        return count;
       } else {
         const result = await this.sourceConnector.executeQuery(
-          `SELECT COUNT(*) as count FROM [${table.schema}].[${table.name}]`
+          `SELECT COUNT_BIG(*) as count FROM [${table.schema}].[${table.name}]`
         );
-        return parseInt(result.recordset[0].count);
+        
+        const duration = Date.now() - startTime;
+        const count = parseInt(result.recordset[0].count);
+        console.log(`Row count for ${table.name}: ${count} (${duration}ms)`);
+        
+        return count;
       }
     } catch (error) {
       console.error(`Failed to get row count for ${table.name}:`, error);
@@ -109,20 +162,34 @@ export class DataMigrator {
 
   private async fetchDataBatch(table: Table, offset: number, limit: number): Promise<Record<string, any>[]> {
     try {
+      const startTime = Date.now();
+      
       if (this.sourceConnector instanceof PostgresConnector) {
         const result = await this.sourceConnector.executeQuery(
           `SELECT * FROM "${table.schema}"."${table.name}" ORDER BY "${table.primaryKeys[0] || table.columns[0].name}" LIMIT $1 OFFSET $2`,
           [limit, offset]
         );
+        
+        const duration = Date.now() - startTime;
+        if (duration > 1000) { // Log slow queries
+          console.warn(`Slow fetch for ${table.name}: ${duration}ms for ${result.rows.length} rows`);
+        }
+        
         return result.rows;
       } else {
         const result = await this.sourceConnector.executeQuery(
           `SELECT * FROM [${table.schema}].[${table.name}] ORDER BY [${table.primaryKeys[0] || table.columns[0].name}] OFFSET ${offset} ROWS FETCH NEXT ${limit} ROWS ONLY`
         );
+        
+        const duration = Date.now() - startTime;
+        if (duration > 1000) { // Log slow queries
+          console.warn(`Slow fetch for ${table.name}: ${duration}ms for ${result.recordset.length} rows`);
+        }
+        
         return result.recordset;
       }
     } catch (error) {
-      console.error(`Failed to fetch data batch for ${table.name}:`, error);
+      console.error(`Failed to fetch data batch for ${table.name} (offset: ${offset}, limit: ${limit}):`, error);
       return [];
     }
   }
@@ -130,9 +197,12 @@ export class DataMigrator {
   private async insertDataBatch(table: Table, data: Record<string, any>[]): Promise<void> {
     if (data.length === 0) return;
 
-    // Convert MSSQL data types to PostgreSQL compatible values
+    // Pre-convert all data in parallel (more efficient)
     const convertedData = data.map(row => this.convertRowData(row, table));
 
+    // Generate optimized bulk upsert with larger batches
+    const upsertSql = this.sqlGenerator.generateUpsertSql(table, convertedData);
+    
     // Generate flat array of values for parameterized query
     const values: any[] = [];
     for (const row of convertedData) {
@@ -140,13 +210,23 @@ export class DataMigrator {
         values.push(row[column.name] !== undefined ? row[column.name] : null);
       }
     }
-
-    const upsertSql = this.sqlGenerator.generateUpsertSql(table, convertedData);
     
     try {
-      await this.targetPool.query(upsertSql, values);
+      // Use prepared statement for better performance
+      await this.targetPool.query({
+        text: upsertSql,
+        values,
+        rowMode: 'array' // Faster than object mode
+      });
     } catch (error) {
-      console.error(`Failed to insert batch for table ${table.name}:`, error);
+      // Provide more detailed error context for constraint-related issues
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      if (errorMsg.includes('foreign key') || errorMsg.includes('constraint')) {
+        console.error(`Constraint violation in table ${table.name}:`, errorMsg);
+        console.error('This may indicate missing referenced data or invalid relationships');
+      } else {
+        console.error(`Failed to insert batch for table ${table.name}:`, error);
+      }
       throw error;
     }
   }

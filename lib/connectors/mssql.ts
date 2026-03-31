@@ -17,39 +17,160 @@ export class MssqlConnector {
   }
 
   async getTables(schemaName: string = 'dbo'): Promise<Table[]> {
-    const tablesQuery = `
-      SELECT table_name
-      FROM information_schema.tables 
-      WHERE table_schema = @schemaName AND table_type = 'BASE TABLE'
-      ORDER BY table_name;
+    console.log(`Fetching tables for schema: ${schemaName}`);
+    
+    // Single optimized query to get all table information at once
+    const query = `
+      WITH table_info AS (
+        SELECT table_name
+        FROM information_schema.tables 
+        WHERE table_schema = @schemaName AND table_type = 'BASE TABLE'
+      ),
+      column_info AS (
+        SELECT 
+          c.table_name,
+          c.column_name,
+          c.data_type,
+          c.is_nullable,
+          c.column_default,
+          c.ordinal_position,
+          COLUMNPROPERTY(OBJECT_ID(c.table_schema + '.' + c.table_name), c.column_name, 'IsIdentity') as is_auto_increment
+        FROM information_schema.columns c
+        WHERE c.table_schema = @schemaName
+      ),
+      primary_keys AS (
+        SELECT ku.table_name, ku.column_name, ku.ordinal_position
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage ku
+          ON tc.constraint_name = ku.constraint_name
+          AND tc.table_schema = ku.table_schema
+          AND tc.table_name = ku.table_name
+        WHERE tc.constraint_type = 'PRIMARY KEY'
+          AND tc.table_schema = @schemaName
+      )
+      SELECT 
+        ti.table_name,
+        (
+          SELECT 
+            ci.column_name as [name],
+            ci.data_type as [dataType],
+            CASE WHEN ci.is_nullable = 'YES' THEN CAST(1 as bit) ELSE CAST(0 as bit) END as [isNullable],
+            ci.column_default as [defaultValue],
+            CASE WHEN pk.column_name IS NOT NULL THEN CAST(1 as bit) ELSE CAST(0 as bit) END as [isPrimaryKey],
+            CASE WHEN ci.is_auto_increment = 1 THEN CAST(1 as bit) ELSE CAST(0 as bit) END as [isAutoIncrement],
+            ci.ordinal_position as [ordinalPosition]
+          FROM column_info ci
+          LEFT JOIN primary_keys pk ON ci.table_name = pk.table_name AND ci.column_name = pk.column_name
+          WHERE ci.table_name = ti.table_name
+          ORDER BY ci.ordinal_position
+          FOR JSON PATH
+        ) as columns_json,
+        ISNULL(
+          STUFF((
+            SELECT ',' + pk.column_name
+            FROM primary_keys pk
+            WHERE pk.table_name = ti.table_name
+            ORDER BY pk.ordinal_position
+            FOR XML PATH('')
+          ), 1, 1, ''),
+          ''
+        ) as primary_keys_csv
+      FROM table_info ti
+      ORDER BY ti.table_name;
     `;
     
+    console.log('Executing optimized MSSQL schema query...');
     const request = this.pool.request();
     request.input('schemaName', sql.NVarChar, schemaName);
-    const tablesResult = await request.query(tablesQuery);
-    
-    const tables: Table[] = [];
+    const result = await request.query(query);
+    console.log(`Found ${result.recordset.length} tables`);
 
-    for (const tableRow of tablesResult.recordset) {
-      const tableName = tableRow.table_name;
+    const tables = await Promise.all(result.recordset.map(async (row) => {
+      let columns = [];
       
-      // Get columns
-      const columns = await this.getColumns(schemaName, tableName);
-      // Get primary keys
-      const primaryKeys = await this.getPrimaryKeys(schemaName, tableName);
-      // Get indexes
-      const indexes = await this.getIndexes(schemaName, tableName);
+      try {
+        columns = row.columns_json ? JSON.parse(row.columns_json) : [];
+      } catch (e) {
+        console.warn(`Failed to parse JSON for table ${row.table_name}:`, e);
+        columns = [];
+      }
 
-      tables.push({
-        name: tableName,
+      // Map SQL Server data types to PostgreSQL
+      columns = columns.map((col: any) => ({
+        name: col.name,
+        dataType: this.mapDataType(col.dataType),
+        isNullable: col.isNullable,
+        defaultValue: col.defaultValue,
+        isPrimaryKey: col.isPrimaryKey,
+        isAutoIncrement: col.isAutoIncrement,
+      }));
+
+      const primaryKeys = row.primary_keys_csv 
+        ? row.primary_keys_csv.split(',').filter((key: string) => key.trim())
+        : [];
+
+      // Get indexes separately to avoid complex query issues
+      const indexes = await this.getTableIndexes(row.table_name, schemaName);
+
+      return {
+        name: row.table_name,
         schema: schemaName,
         columns,
         primaryKeys,
         indexes,
-      });
-    }
+      };
+    }));
 
     return tables;
+  }
+
+  private async getTableIndexes(tableName: string, schemaName: string): Promise<Index[]> {
+    try {
+      const query = `
+        SELECT 
+          i.name as index_name,
+          i.is_unique,
+          c.name as column_name,
+          ic.key_ordinal
+        FROM sys.indexes i
+        JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+        JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+        JOIN sys.tables t ON i.object_id = t.object_id
+        JOIN sys.schemas s ON t.schema_id = s.schema_id
+        WHERE s.name = @schemaName 
+          AND t.name = @tableName 
+          AND i.is_primary_key = 0
+          AND i.type > 0  -- Exclude heaps
+        ORDER BY i.name, ic.key_ordinal
+      `;
+
+      const request = this.pool.request();
+      request.input('schemaName', sql.NVarChar, schemaName);
+      request.input('tableName', sql.NVarChar, tableName);
+      const result = await request.query(query);
+
+      // Group columns by index name
+      const indexMap = new Map<string, { columns: string[], isUnique: boolean }>();
+      
+      for (const row of result.recordset) {
+        if (!indexMap.has(row.index_name)) {
+          indexMap.set(row.index_name, {
+            columns: [],
+            isUnique: row.is_unique
+          });
+        }
+        indexMap.get(row.index_name)!.columns.push(row.column_name);
+      }
+
+      return Array.from(indexMap.entries()).map(([name, info]) => ({
+        name,
+        columns: info.columns,
+        isUnique: info.isUnique,
+      }));
+    } catch (error) {
+      console.warn(`Failed to fetch indexes for table ${tableName}:`, error);
+      return [];
+    }
   }
 
   private async getColumns(schemaName: string, tableName: string): Promise<Column[]> {
@@ -113,35 +234,6 @@ export class MssqlConnector {
     const result = await request.query(query);
     
     return result.recordset.map(row => row.column_name);
-  }
-
-  private async getIndexes(schemaName: string, tableName: string): Promise<Index[]> {
-    const query = `
-      SELECT 
-        i.name as index_name,
-        STRING_AGG(c.name, ',') as column_names,
-        i.is_unique
-      FROM sys.indexes i
-      JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
-      JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
-      JOIN sys.tables t ON i.object_id = t.object_id
-      JOIN sys.schemas s ON t.schema_id = s.schema_id
-      WHERE s.name = @schemaName 
-        AND t.name = @tableName
-        AND i.is_primary_key = 0
-      GROUP BY i.name, i.is_unique;
-    `;
-    
-    const request = this.pool.request();
-    request.input('schemaName', sql.NVarChar, schemaName);
-    request.input('tableName', sql.NVarChar, tableName);
-    const result = await request.query(query);
-    
-    return result.recordset.map(row => ({
-      name: row.index_name,
-      columns: row.column_names.split(','),
-      isUnique: row.is_unique,
-    }));
   }
 
   private mapDataType(mssqlType: string): string {

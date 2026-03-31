@@ -142,7 +142,7 @@ export class SqlGenerator {
     }
 
     if (column.defaultValue && !column.isAutoIncrement) {
-      sql += ` DEFAULT ${column.defaultValue}`;
+      sql += ` DEFAULT ${this.translateDefaultValue(column.defaultValue)}`;
     }
 
     return sql;
@@ -171,6 +171,76 @@ export class SqlGenerator {
     };
 
     return typeMap[dataType.toLowerCase()] || 'TEXT';
+  }
+
+  private translateDefaultValue(defaultValue: string): string {
+    if (!defaultValue) return defaultValue;
+
+    // Remove surrounding parentheses that MSSQL often adds to default values
+    let cleanValue = defaultValue.trim();
+    if (cleanValue.startsWith('(') && cleanValue.endsWith(')')) {
+      cleanValue = cleanValue.slice(1, -1).trim();
+    }
+
+    // Convert MSSQL functions to PostgreSQL equivalents
+    const translations: Record<string, string> = {
+      'GETDATE()': 'NOW()',
+      'getdate()': 'NOW()',
+      'GETUTCDATE()': 'CURRENT_TIMESTAMP',
+      'getutcdate()': 'CURRENT_TIMESTAMP',
+      'SYSDATETIME()': 'NOW()',
+      'sysdatetime()': 'NOW()',
+      'SYSUTCDATETIME()': 'CURRENT_TIMESTAMP',
+      'sysutcdatetime()': 'CURRENT_TIMESTAMP',
+      'NEWID()': 'gen_random_uuid()',
+      'newid()': 'gen_random_uuid()',
+      'RAND()': 'RANDOM()',
+      'rand()': 'RANDOM()',
+      'USER_ID()': 'NULL', // No direct equivalent
+      'user_id()': 'NULL',
+      'USER_NAME()': 'USER',
+      'user_name()': 'USER',
+    };
+
+    // Check for exact matches first
+    if (translations[cleanValue]) {
+      return translations[cleanValue];
+    }
+
+    // Handle parameterized functions and more complex cases
+    let translatedValue = cleanValue;
+
+    // Replace MSSQL date functions with PostgreSQL equivalents (case-insensitive)
+    translatedValue = translatedValue.replace(/\bGETDATE\(\s*\)/gi, 'NOW()');
+    translatedValue = translatedValue.replace(/\bGETUTCDATE\(\s*\)/gi, 'CURRENT_TIMESTAMP');
+    translatedValue = translatedValue.replace(/\bSYSDATETIME\(\s*\)/gi, 'NOW()');
+    translatedValue = translatedValue.replace(/\bSYSUTCDATETIME\(\s*\)/gi, 'CURRENT_TIMESTAMP');
+    translatedValue = translatedValue.replace(/\bNEWID\(\s*\)/gi, 'gen_random_uuid()');
+    translatedValue = translatedValue.replace(/\bRAND\(\s*\)/gi, 'RANDOM()');
+
+    // Handle DATEPART, DATENAME, DATEADD, DATEDIFF functions
+    translatedValue = translatedValue.replace(/\bDATEPART\s*\(\s*([^,]+),\s*([^)]+)\)/gi, 'EXTRACT($1 FROM $2)');
+    translatedValue = translatedValue.replace(/\bYEAR\s*\(\s*([^)]+)\s*\)/gi, 'EXTRACT(YEAR FROM $1)');
+    translatedValue = translatedValue.replace(/\bMONTH\s*\(\s*([^)]+)\s*\)/gi, 'EXTRACT(MONTH FROM $1)');
+    translatedValue = translatedValue.replace(/\bDAY\s*\(\s*([^)]+)\s*\)/gi, 'EXTRACT(DAY FROM $1)');
+
+    // Handle string functions
+    translatedValue = translatedValue.replace(/\bLEN\s*\(\s*([^)]+)\s*\)/gi, 'LENGTH($1)');
+    translatedValue = translatedValue.replace(/\bLTRIM\s*\(\s*([^)]+)\s*\)/gi, 'LTRIM($1)');
+    translatedValue = translatedValue.replace(/\bRTRIM\s*\(\s*([^)]+)\s*\)/gi, 'RTRIM($1)');
+    translatedValue = translatedValue.replace(/\bISNULL\s*\(\s*([^,]+),\s*([^)]+)\s*\)/gi, 'COALESCE($1, $2)');
+
+    // Handle quoted strings - make sure they use single quotes for PostgreSQL
+    if (translatedValue.startsWith("'") && translatedValue.endsWith("'")) {
+      return translatedValue; // Already properly quoted
+    }
+
+    // If it looks like a string literal with double quotes, convert to single quotes
+    if (translatedValue.match(/^["'].+["']$/)) {
+      return `'${translatedValue.slice(1, -1).replace(/'/g, "''")}'`;
+    }
+
+    return translatedValue;
   }
 
   generateMigrationScript(comparison: SchemaComparison): string {

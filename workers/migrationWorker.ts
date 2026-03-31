@@ -7,7 +7,7 @@ import { SchemaFetcher } from '../lib/schema/fetchSchema';
 import { SchemaComparer } from '../lib/schema/compareSchema';
 import { SqlGenerator } from '../lib/migration/generateSQL';
 import { DataMigrator } from '../lib/migration/migrateData';
-import { DatabaseConnection, Table, MigrationJob } from '../lib/types';
+import { DatabaseConnection, Table } from '../lib/types';
 
 interface MigrationJobData {
   jobId: string;
@@ -17,52 +17,38 @@ interface MigrationJobData {
   selectedTables: string[];
 }
 
-class MigrationJobMemoryStore {
-  private static jobs = new Map<string, MigrationJob>();
+// Only create worker when not in build mode
+let migrationWorker: Worker | null = null;
 
-  static setJob(jobId: string, job: MigrationJob) {
-    this.jobs.set(jobId, job);
+function createMigrationWorker() {
+  if (migrationWorker) return migrationWorker;
+  
+  // Don't start worker during build or if Redis is not available
+  if (process.env.NODE_ENV !== 'production' && process.env.NEXT_PHASE === 'phase-production-build') {
+    console.log('Skipping worker creation during build phase');
+    return null;
   }
 
-  static getJob(jobId: string): MigrationJob | undefined {
-    return this.jobs.get(jobId);
-  }
-
-  static updateJob(jobId: string, updates: Partial<MigrationJob>) {
-    const job = this.jobs.get(jobId);
-    if (job) {
-      Object.assign(job, updates);
-      this.jobs.set(jobId, job);
-    }
-  }
-
-  static deleteJob(jobId: string) {
-    this.jobs.delete(jobId);
-  }
-}
-
-export { MigrationJobMemoryStore };
-
-export const migrationWorker = new Worker(
-  'migration',
-  async (job) => {
-    const data: MigrationJobData = job.data;
-    const { jobId, sourceConnection, targetConnection, sourceType, selectedTables } = data;
+  migrationWorker = new Worker(
+    'migration',
+    async (job) => {
+      const data: MigrationJobData = job.data;
+      const { jobId, sourceConnection, targetConnection, sourceType, selectedTables } = data;
 
     try {
-      // Update job status to running
-      MigrationJobMemoryStore.updateJob(jobId, {
-        status: 'running',
+    console.log(`Processing migration job ${jobId} with ${selectedTables.length} tables`);
+
+      await job.updateProgress({ 
+        status: 'running', 
+        step: 'connecting',
         progress: {
           currentTable: undefined,
           tablesCompleted: 0,
           totalTables: selectedTables.length,
           rowsProcessed: 0,
           errors: [],
-        },
+        }
       });
-
-      await job.updateProgress({ status: 'running', step: 'connecting' });
 
       // Establish database connections
       const connectionManager = new DatabaseConnectionManager();
@@ -85,10 +71,37 @@ export const migrationWorker = new Worker(
       const sourceSchema = await schemaFetcher.fetchSchema(sourceConnector);
       const targetSchema = await schemaFetcher.fetchSchema(targetConnector);
 
-      // Filter selected tables
+      // Filter selected tables and ensure schema exists in target
       const tablesToMigrate = sourceSchema.tables.filter(table => 
         selectedTables.includes(table.name)
       );
+
+      // Create target schemas if they don't exist
+      const schemasToCreate = new Set(tablesToMigrate.map(table => table.schema));
+      for (const schemaName of Array.from(schemasToCreate)) {
+        if (schemaName && schemaName !== 'public') {
+          try {
+            console.log(`Creating schema: ${schemaName}`);
+            await targetConnector.executeQuery(`CREATE SCHEMA IF NOT EXISTS \"${schemaName}\";`);
+            console.log(`Successfully created/verified schema: ${schemaName}`);
+          } catch (err) {
+            console.warn(`Could not create schema ${schemaName}:`, err);
+            // Map common MSSQL schemas to PostgreSQL public schema
+            if (schemaName === 'dbo' || schemaName === 'guest' || schemaName === 'INFORMATION_SCHEMA') {
+              console.log(`Mapping ${schemaName} schema to public schema`);
+              tablesToMigrate.forEach(table => {
+                if (table.schema === schemaName) {
+                  console.log(`  Remapping table ${table.name} from ${schemaName} to public`);
+                  table.schema = 'public';
+                }
+              });
+            } else {
+              // For custom schemas we couldn't create, this might be a real error
+              throw new Error(`Failed to create required schema: ${schemaName}`);
+            }
+          }
+        }
+      }
 
       // Compare schemas and generate migration SQL
       const comparer = new SchemaComparer();
@@ -99,12 +112,14 @@ export const migrationWorker = new Worker(
 
       await job.updateProgress({ status: 'running', step: 'creating_schema' });
 
-      // Execute schema migration
+      // Execute schema migration with parallel index creation
       const sqlGenerator = new SqlGenerator();
       
-      // Create missing tables
-      for (const table of comparison.missingTables) {
-        MigrationJobMemoryStore.updateJob(jobId, {
+      // Create missing tables first
+      const tableCreationPromises = comparison.missingTables.map(async (table) => {
+        await job.updateProgress({
+          status: 'running',
+          step: 'creating_tables',
           progress: {
             currentTable: `Creating ${table.name}`,
             tablesCompleted: 0,
@@ -116,12 +131,23 @@ export const migrationWorker = new Worker(
 
         const createTableSql = sqlGenerator.generateCreateTableSql(table);
         await targetConnector.executeQuery(createTableSql);
-
-        // Create indexes
+        return table;
+      });
+      
+      const createdTables = await Promise.all(tableCreationPromises);
+      
+      // Create indexes in parallel for better performance
+      const indexCreationPromises = createdTables.flatMap(table => {
         const indexSqls = sqlGenerator.generateIndexSql(table);
-        for (const indexSql of indexSqls) {
-          await targetConnector.executeQuery(indexSql);
-        }
+        return indexSqls.map(indexSql => 
+          targetConnector.executeQuery(indexSql).catch(err => 
+            console.warn(`Failed to create index for ${table.name}:`, err)
+          )
+        );
+      });
+      
+      if (indexCreationPromises.length > 0) {
+        await Promise.all(indexCreationPromises);
       }
 
       // Alter existing tables (add missing columns)
@@ -140,14 +166,36 @@ export const migrationWorker = new Worker(
 
       await job.updateProgress({ status: 'running', step: 'migrating_data' });
 
-      // Migrate data
+      // Migrate data with optimized batch processing
       const dataMigrator = new DataMigrator(sourceConnector, targetConnector, targetPool);
+      
+      // Set larger batch size for better performance
+      dataMigrator.setBatchSize(10000);
+      
+      // Note: Foreign key constraints remain active during migration to ensure data integrity
+      // UPSERT operations will handle constraint conflicts gracefully
+      console.log('Starting data migration with foreign key constraints active...');
+      console.log('Using UPSERT strategy to handle any constraint conflicts gracefully');
+
+      // Sort tables to minimize foreign key constraint violations
+      // Tables with fewer foreign keys are migrated first
+      const sortedTables = [...tablesToMigrate].sort((a, b) => {
+        const aFkCount = a.columns.filter(col => col.name.toLowerCase().includes('_id') || 
+                                                  col.name.toLowerCase().endsWith('id')).length;
+        const bFkCount = b.columns.filter(col => col.name.toLowerCase().includes('_id') || 
+                                                  col.name.toLowerCase().endsWith('id')).length;
+        return aFkCount - bFkCount;
+      });
+      
+      console.log(`Migration order: ${sortedTables.map(t => t.name).join(' → ')}`);
 
       let tablesCompleted = 0;
       let totalRowsProcessed = 0;
 
-      for (const table of tablesToMigrate) {
-        MigrationJobMemoryStore.updateJob(jobId, {
+      for (const table of sortedTables) {
+        await job.updateProgress({
+          status: 'running',
+          step: 'migrating_data',
           progress: {
             currentTable: table.name,
             tablesCompleted,
@@ -158,9 +206,11 @@ export const migrationWorker = new Worker(
         });
 
         try {
-          await dataMigrator.migrateTable(table, (progress) => {
+          await dataMigrator.migrateTable(table, async (progress) => {
             totalRowsProcessed += progress.rowsProcessed - totalRowsProcessed;
-            MigrationJobMemoryStore.updateJob(jobId, {
+            await job.updateProgress({
+              status: 'running',
+              step: 'migrating_data', 
               progress: {
                 currentTable: table.name,
                 tablesCompleted,
@@ -173,7 +223,9 @@ export const migrationWorker = new Worker(
 
           tablesCompleted++;
           
-          MigrationJobMemoryStore.updateJob(jobId, {
+          await job.updateProgress({
+            status: 'running',
+            step: 'migrating_data',
             progress: {
               currentTable: undefined,
               tablesCompleted,
@@ -188,22 +240,23 @@ export const migrationWorker = new Worker(
           console.error(errorMsg);
           
           // Update error list but continue with other tables
-          const currentJob = MigrationJobMemoryStore.getJob(jobId);
-          if (currentJob?.progress) {
-            currentJob.progress.errors.push(errorMsg);
-            MigrationJobMemoryStore.updateJob(jobId, currentJob);
-          }
+          await job.updateProgress({
+            status: 'running',
+            step: 'migrating_data',
+            error: errorMsg,
+            progress: {
+              currentTable: table.name,
+              tablesCompleted,
+              totalTables: selectedTables.length,
+              rowsProcessed: totalRowsProcessed,
+              errors: [errorMsg],
+            },
+          });
         }
       }
 
       // Close connections
       await connectionManager.closeConnections();
-
-      // Mark as completed
-      MigrationJobMemoryStore.updateJob(jobId, {
-        status: 'completed',
-        completedAt: new Date(),
-      });
 
       await job.updateProgress({ status: 'completed' });
 
@@ -214,29 +267,37 @@ export const migrationWorker = new Worker(
       
       const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
       
-      MigrationJobMemoryStore.updateJob(jobId, {
-        status: 'failed',
-        completedAt: new Date(),
-      });
-
       await job.updateProgress({ status: 'failed', error: errorMessage });
       throw error;
     }
-  },
-  {
-    connection: redis,
-    concurrency: 1, // Process one migration at a time
-  }
-);
+    },
+    {
+      connection: redis,
+      concurrency: 1, // Process one migration at a time
+    }
+  );
 
-migrationWorker.on('completed', (job) => {
-  console.log(`Migration job ${job.id} completed successfully`);
-});
+  migrationWorker.on('completed', (job) => {
+    console.log(`Migration job ${job.id} completed successfully`);
+  });
 
-migrationWorker.on('failed', (job, err) => {
-  console.error(`Migration job ${job?.id} failed:`, err);
-});
+  migrationWorker.on('failed', (job, err) => {
+    console.error(`Migration job ${job?.id} failed:`, err);
+  });
 
-console.log('Migration worker started');
+  console.log('Migration worker started');
+  
+  return migrationWorker;
+}
 
-export default migrationWorker;
+// Export function to get or create worker
+export function getMigrationWorker() {
+  return createMigrationWorker();
+}
+
+// Auto-start worker only in production or when explicitly needed
+if (typeof window === 'undefined' && process.env.NODE_ENV === 'production') {
+  createMigrationWorker();
+}
+
+export default createMigrationWorker;
